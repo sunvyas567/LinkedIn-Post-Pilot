@@ -1,0 +1,15 @@
+{
+  "projects": {
+    "default": "myfinappuserreg"
+  },
+  "targets": {
+    "myfinappuserreg": {
+      "hosting": {
+        "post-pilot": [
+          "linkedin-post-pilot-aitools-sunarc"
+        ]
+      }
+    }
+  },
+  "etags": {}
+}
