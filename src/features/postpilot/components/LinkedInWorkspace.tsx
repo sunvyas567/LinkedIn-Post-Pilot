@@ -1,3 +1,4 @@
+import { APP_API_BASE_URL } from '../../../platform/config';
 declare global {
   var LanguageModel: any;
   interface Window {
@@ -7,16 +8,22 @@ declare global {
     webkitSpeechRecognition?: any;
   }
 }
+// Add these 2 imports to the top of your original 2000-line file:
+import { useAuth } from '../../../context/AuthContext';
+import { DemoReadOnlyGuard } from '../../../components/auth/DemoReadOnlyGuard';
 import React, { useState, useEffect, useRef} from 'react';
+import { authHeaders } from '../../../platform/client';
 import { useEditor, EditorContent } from '@tiptap/react';
 import StarterKit from '@tiptap/starter-kit';
 import Placeholder from '@tiptap/extension-placeholder';
 import Link from '@tiptap/extension-link';
 import Image from '@tiptap/extension-image';
+
+
 //import { WorkspaceProps, PostData } from '../types/linkedin';
-//import { PostEditor } from '../components/PostEditor';
-//import { PostPreview } from '../components/PostPreview';
-//import { AiControlTab } from '../components/AiControlsTab';
+//import { PostEditor } from './PostEditor';
+//import { PostPreview } from './PostPreview';
+//import { AiControlTab } from './AiControlsTab';
 //import { convertToLinkedInUnicode } from '../utils/unicodeUtils';
 //import { useVoiceDictation } from '../hooks/useVoiceDictation';
 //import { checkBrowserAiAvailability, generateWithBrowserAi } from '../services/aiService';
@@ -69,7 +76,7 @@ type CloudAiResult = {
 
 
 const LINKEDIN_MAX_CHARS = 3000;
-const BACKEND_URL = (import.meta as any).env?.VITE_BACKEND_URL || 'http://localhost:8000';
+const BACKEND_URL = APP_API_BASE_URL;
 
 // Fallback constants for context selection & tones
 const MEETING_CONTEXTS = [
@@ -655,7 +662,17 @@ const formatToHtml = (rawText: string, isListVariant: boolean): string => {
   return htmlBlocks.join('');
 };
 
-function LinkedInWorkspace () {
+interface LinkedInWorkspaceProps {
+  user?: any;
+  isDemo?: boolean;
+}
+
+export function LinkedInWorkspace ({ user, isDemo }: LinkedInWorkspaceProps) {
+  // Inject SaaS Auth Hooks at the top of your component body:
+  // Extract auth tier states
+  const { isPro, isTrial, openUpgradeModal } = useAuth();
+
+  
   const [currentView, setCurrentView] = useState<'landing' | 'workspace'>('landing');
   const [showAuthConfig, setShowAuthConfig] = useState(false);
   const [activeTab, setActiveTab] = useState<'inputs' | 'ai' | 'editor' | 'preview'>('inputs');
@@ -713,6 +730,10 @@ function LinkedInWorkspace () {
   const linkedinTabRef = useRef<Window | null>(null);
   const [canScrollLeft, setCanScrollLeft] = useState(false);
   const [canScrollRight, setCanScrollRight] = useState(true);
+
+  // Track daily trial usage counter
+  const [dailyGenerations, setDailyGenerations] = useState<number>(0);
+  const MAX_FREE_DAILY = 5;
 
   const checkScroll = () => {
   if (tabsNavRef.current) {
@@ -943,6 +964,12 @@ function LinkedInWorkspace () {
     }
   }, [editor]);
 
+  useEffect(() => {
+    if (editor) {
+      editor.setEditable(!isDemo);
+    }
+  }, [editor, isDemo]);
+  
   const checkBrowserAi = async (startModelDownload = false) => {
     setBrowserAiStatus('checking');
     setBrowserAiMessage('Checking local AI...');
@@ -1191,6 +1218,18 @@ function LinkedInWorkspace () {
 };
   const generateMultiVariants = async () => {
 
+    // 🔒 Demo Guard
+    if (isDemo) {
+      openUpgradeModal();
+      return;
+    }
+
+    // 🔒 Free Trial 5 Posts/Day Limit Guard
+    if (!isPro && dailyGenerations >= MAX_FREE_DAILY) {
+      alert(`You've reached your daily limit of ${MAX_FREE_DAILY} free post generations. Upgrade to Pro Pilot for unlimited creation!`);
+      openUpgradeModal();
+      return;
+    }
     const contextText = prompt.trim();
     
     // Guard: Halt generation if prompt/voice input is empty
@@ -1354,7 +1393,7 @@ function LinkedInWorkspace () {
           const effectiveApiKey = cloudApiKey || undefined;
           const response = await fetch(`${BACKEND_URL}/api/v1/llm/stream`, {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json', 'Accept': 'text/event-stream' },
+            headers: { 'Content-Type': 'application/json', 'Accept': 'text/event-stream', ...authHeaders() },
             body: JSON.stringify({
               provider: effectiveProvider,
               model: effectiveModel,
@@ -1518,6 +1557,8 @@ function LinkedInWorkspace () {
     } finally {
       setIsGenerating(false);
     }
+    // Track count upon success:
+  setDailyGenerations((prev) => prev + 1);
   };
 
   const applyVariantToEditor = (htmlContent: string) => {
@@ -2422,7 +2463,7 @@ function LinkedInWorkspace () {
               </div>
              
           )}
-
+          
           {/* TAB 3: POST CANVAS EDITOR */}
           {activeTab === 'editor' && (
             <div className="workspace-card" style={{ backgroundColor: '#ffffff', borderRadius: '16px', padding: '24px', border: '1px solid #e2e8f0', display: 'flex', flexDirection: 'column', gap: '18px' }}>
@@ -2435,120 +2476,125 @@ function LinkedInWorkspace () {
                   </span>
                 </div>
 
-                {/* TIPTAP TOOLBAR */}
-                {editor && (
-                  <div className="toolbar-wrap" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px', backgroundColor: '#f8fafc', padding: '8px 12px', borderRadius: '10px', border: '1px solid #e2e8f0', width: '100%', boxSizing: 'border-box' }}>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '4px', flexWrap: 'wrap' }}>
-                      <button
-                        type="button"
-                        onClick={() => editor.chain().focus().toggleBold().run()}
-                        style={{
-                          width: '32px',
-                          height: '32px',
-                          borderRadius: '6px',
-                          border: editor.isActive('bold') ? '1px solid #0066c2' : '1px solid transparent',
-                          backgroundColor: editor.isActive('bold') ? '#eff6ff' : 'transparent',
-                          color: editor.isActive('bold') ? '#0066c2' : '#475569',
-                          cursor: 'pointer',
-                          display: 'flex',
-                          alignItems: 'center',
-                          justifyContent: 'center'
-                        }}
-                        title="Bold"
-                      >
-                        <Bold size={15} />
-                      </button>
+                {/* GUARDED TOOLBAR AND EDITOR CONTAINER */}
+                <DemoReadOnlyGuard fallbackTooltip="Canvas editing is locked in Demo Mode">
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+                    {/* TIPTAP TOOLBAR */}
+                    {editor && (
+                      <div className="toolbar-wrap" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px', backgroundColor: '#f8fafc', padding: '8px 12px', borderRadius: '10px', border: '1px solid #e2e8f0', width: '100%', boxSizing: 'border-box' }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '4px', flexWrap: 'wrap' }}>
+                          <button
+                            type="button"
+                            onClick={() => editor.chain().focus().toggleBold().run()}
+                            style={{
+                              width: '32px',
+                              height: '32px',
+                              borderRadius: '6px',
+                              border: editor.isActive('bold') ? '1px solid #0066c2' : '1px solid transparent',
+                              backgroundColor: editor.isActive('bold') ? '#eff6ff' : 'transparent',
+                              color: editor.isActive('bold') ? '#0066c2' : '#475569',
+                              cursor: 'pointer',
+                              display: 'flex',
+                              alignItems: 'center',
+                              justifyContent: 'center'
+                            }}
+                            title="Bold"
+                          >
+                            <Bold size={15} />
+                          </button>
 
-                      <button
-                        type="button"
-                        onClick={() => editor.chain().focus().toggleItalic().run()}
-                        style={{
-                          width: '32px',
-                          height: '32px',
-                          borderRadius: '6px',
-                          border: editor.isActive('italic') ? '1px solid #0066c2' : '1px solid transparent',
-                          backgroundColor: editor.isActive('italic') ? '#eff6ff' : 'transparent',
-                          color: editor.isActive('italic') ? '#0066c2' : '#475569',
-                          cursor: 'pointer',
-                          display: 'flex',
-                          alignItems: 'center',
-                          justifyContent: 'center'
-                        }}
-                        title="Italic"
-                      >
-                        <Italic size={15} />
-                      </button>
+                          <button
+                            type="button"
+                            onClick={() => editor.chain().focus().toggleItalic().run()}
+                            style={{
+                              width: '32px',
+                              height: '32px',
+                              borderRadius: '6px',
+                              border: editor.isActive('italic') ? '1px solid #0066c2' : '1px solid transparent',
+                              backgroundColor: editor.isActive('italic') ? '#eff6ff' : 'transparent',
+                              color: editor.isActive('italic') ? '#0066c2' : '#475569',
+                              cursor: 'pointer',
+                              display: 'flex',
+                              alignItems: 'center',
+                              justifyContent: 'center'
+                            }}
+                            title="Italic"
+                          >
+                            <Italic size={15} />
+                          </button>
 
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const previousUrl = editor.getAttributes('link').href;
-                          const url = window.prompt('URL', previousUrl);
-                          if (url === null) return;
-                          if (url === '') {
-                            editor.chain().focus().extendMarkRange('link').unsetLink().run();
-                            return;
-                          }
-                          editor.chain().focus().extendMarkRange('link').setLink({ href: url }).run();
-                        }}
-                        style={{
-                          width: '32px',
-                          height: '32px',
-                          borderRadius: '6px',
-                          border: editor.isActive('link') ? '1px solid #0066c2' : '1px solid transparent',
-                          backgroundColor: editor.isActive('link') ? '#eff6ff' : 'transparent',
-                          color: editor.isActive('link') ? '#0066c2' : '#475569',
-                          cursor: 'pointer',
-                          display: 'flex',
-                          alignItems: 'center',
-                          justifyContent: 'center'
-                        }}
-                        title="Link"
-                      >
-                        <LinkIcon size={15} />
-                      </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const previousUrl = editor.getAttributes('link').href;
+                              const url = window.prompt('URL', previousUrl);
+                              if (url === null) return;
+                              if (url === '') {
+                                editor.chain().focus().extendMarkRange('link').unsetLink().run();
+                                return;
+                              }
+                              editor.chain().focus().extendMarkRange('link').setLink({ href: url }).run();
+                            }}
+                            style={{
+                              width: '32px',
+                              height: '32px',
+                              borderRadius: '6px',
+                              border: editor.isActive('link') ? '1px solid #0066c2' : '1px solid transparent',
+                              backgroundColor: editor.isActive('link') ? '#eff6ff' : 'transparent',
+                              color: editor.isActive('link') ? '#0066c2' : '#475569',
+                              cursor: 'pointer',
+                              display: 'flex',
+                              alignItems: 'center',
+                              justifyContent: 'center'
+                            }}
+                            title="Link"
+                          >
+                            <LinkIcon size={15} />
+                          </button>
 
-                      <input type="file" ref={fileInputRef} onChange={handleImageUpload} accept="image/*" style={{ display: 'none' }} />
-                      <button
-                        type="button"
-                        onClick={() => fileInputRef.current?.click()}
-                        style={{
-                          padding: '6px 10px',
-                          borderRadius: '6px',
-                          border: '1px solid #cbd5e1',
-                          backgroundColor: '#eff6ff',
-                          color: '#0066c2',
-                          fontSize: '11px',
-                          fontWeight: '700',
-                          cursor: 'pointer',
-                          display: 'flex',
-                          alignItems: 'center',
-                          gap: '4px'
-                        }}
-                      >
-                        <ImageIcon size={14} /> Add Image
-                      </button>
-                    </div>
+                          <input type="file" ref={fileInputRef} onChange={handleImageUpload} accept="image/*" style={{ display: 'none' }} />
+                          <button
+                            type="button"
+                            onClick={() => fileInputRef.current?.click()}
+                            style={{
+                              padding: '6px 10px',
+                              borderRadius: '6px',
+                              border: '1px solid #cbd5e1',
+                              backgroundColor: '#eff6ff',
+                              color: '#0066c2',
+                              fontSize: '11px',
+                              fontWeight: '700',
+                              cursor: 'pointer',
+                              display: 'flex',
+                              alignItems: 'center',
+                              gap: '4px'
+                            }}
+                          >
+                            <ImageIcon size={14} /> Add Image
+                          </button>
+                        </div>
 
-                    <div style={{ display: 'flex', gap: '3px', alignItems: 'center' }}>
-                      {emojiAndSymbolsList.map((item) => (
-                        <button
-                          key={item}
-                          type="button"
-                          onClick={() => editor.chain().focus().insertContent(item).run()}
-                          style={{ border: 'none', background: 'none', fontSize: '13px', cursor: 'pointer', padding: '2px 4px' }}
-                        >
-                          {item}
-                        </button>
-                      ))}
+                        <div style={{ display: 'flex', gap: '3px', alignItems: 'center' }}>
+                          {emojiAndSymbolsList.map((item) => (
+                            <button
+                              key={item}
+                              type="button"
+                              onClick={() => editor.chain().focus().insertContent(item).run()}
+                              style={{ border: 'none', background: 'none', fontSize: '13px', cursor: 'pointer', padding: '2px 4px' }}
+                            >
+                              {item}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {/* TIPTAP EDITOR CONTAINER */}
+                    <div className="rich-editor-box" style={{ border: '1px solid #cbd5e1', borderRadius: '8px', padding: '12px', minHeight: '160px', backgroundColor: '#ffffff' }}>
+                      <EditorContent editor={editor} />
                     </div>
                   </div>
-                )}
-
-                {/* TIPTAP EDITOR CONTAINER */}
-                <div className="rich-editor-box" style={{ border: '1px solid #cbd5e1', borderRadius: '8px', padding: '12px', minHeight: '160px', backgroundColor: '#ffffff' }}>
-                  <EditorContent editor={editor} />
-                </div>
+                </DemoReadOnlyGuard>
 
                 {/* DRAFT ACTIONS */}
                 <div className="draft-actions" style={{ display: 'flex', gap: '10px', alignItems: 'center' }}>
@@ -2573,6 +2619,12 @@ function LinkedInWorkspace () {
                       boxShadow: '0 2px 4px rgba(0, 0, 0, 0.1)',
                     }}
                     onClick={async (e) => {
+                      if (isDemo) {
+                        e.preventDefault();
+                        openUpgradeModal();
+                        return;
+                      }
+
                       // 1. Fetch raw HTML directly from editor
                       const rawHtml = editor ? editor.getHTML() : '';
                       
@@ -2614,17 +2666,35 @@ function LinkedInWorkspace () {
 
                   <button
                     type="button"
-                    disabled={true}
-                    style={{ flex: 1, backgroundColor: '#94a3b8', color: '#ffffff', border: 'none', padding: '12px', borderRadius: '8px', fontWeight: '700', fontSize: '13px', cursor: 'not-allowed', opacity: 0.75, display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '6px' }}
+                    onClick={() => {
+                      if (!isPro) {
+                        openUpgradeModal();
+                      }
+                    }}
+                    style={{
+                      flex: 1,
+                      backgroundColor: isPro ? '#059669' : '#94a3b8',
+                      color: '#ffffff',
+                      border: 'none',
+                      padding: '12px',
+                      borderRadius: '8px',
+                      fontWeight: '700',
+                      fontSize: '13px',
+                      cursor: isPro ? 'pointer' : 'pointer',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      gap: '6px'
+                    }}
                   >
                     <Lock size={15} />
-                    <span>Publish Direct API (DM)</span>
+                    <span>{isPro ? '🚀 Publish Direct API' : '🔒 Unlock Direct Publish (Pro)'}</span>
                   </button>
                 </div>
               </div>
             </div>
           )}
-
+         
           {/* TAB 4: LIVE POST PREVIEW */}
           {activeTab === 'preview' && (
             <div className="workspace-card" style={{ backgroundColor: '#ffffff', borderRadius: '16px', padding: '24px', border: '1px solid #e2e8f0', display: 'flex', flexDirection: 'column', gap: '18px' }}>

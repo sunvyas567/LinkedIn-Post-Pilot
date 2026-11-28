@@ -11,6 +11,9 @@ jobs:
 
     env:
       VITE_BACKEND_URL: ${{ vars.VITE_BACKEND_URL }}
+      VITE_SAAS_API_BASE_URL: ${{ vars.VITE_SAAS_API_BASE_URL }}
+      VITE_APPLICATION_CODE: ${{ vars.VITE_APPLICATION_CODE }}
+      VITE_SAAS_TOKEN_KEY: ${{ vars.VITE_SAAS_TOKEN_KEY }}
 
     steps:
       - name: Checkout code

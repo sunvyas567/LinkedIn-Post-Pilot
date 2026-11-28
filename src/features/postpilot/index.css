@@ -1,0 +1,47 @@
+@import "tailwindcss";
+
+/* src/index.css */
+
+body {
+  background-color: #020617; /* slate-950 */
+  color: #f8fafc; /* slate-100 */
+  font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  min-height: 100vh;
+  margin: 0;
+  padding: 0;
+}
+
+button {
+  cursor: pointer;
+  transition: all 150ms ease;
+  border: none;
+  background: transparent;
+  padding: 0;
+  outline: none;
+}
+
+/* TipTap Editor Styles */
+.tiptap-editor-frame {
+  border: 1px solid #1e293b;
+  border-radius: 0.75rem;
+  min-height: 180px;
+  background-color: #020617;
+  padding: 0.5rem;
+}
+
+.tiptap-editor-frame .ProseMirror {
+  min-height: 170px;
+  padding: 0.5rem;
+  outline: none;
+  font-size: 0.875rem;
+  color: #f8fafc;
+  line-height: 1.625;
+}
+
+.tiptap-editor-frame .ProseMirror p.is-editor-empty:first-child::before {
+  content: attr(data-placeholder);
+  float: left;
+  color: #64748b;
+  pointer-events: none;
+  height: 0;
+}
