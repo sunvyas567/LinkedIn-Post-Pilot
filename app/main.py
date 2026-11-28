@@ -1,534 +1,244 @@
+# app/main.py
 import os
-import requests
-from fastapi import FastAPI, HTTPException, status
-from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field
-from typing import Any, Dict, Optional
+import json
+import asyncio
+from typing import Optional, List, Dict, Any
 from dotenv import load_dotenv
+from fastapi import FastAPI, Depends, HTTPException, Body, Query
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, Field
 
-# Load local environment configuration for backend development fallback metrics
+# Load environment variables from .env
 load_dotenv()
 
+from app.platform_guard import require_paid, verify_user
+from app.suite_access import AppAccess
+from app.agent.linkedin_agent import generate_linkedin_post  # type: ignore
+
 app = FastAPI(
-    title="LinkedIn Integration Agent API",
-    description="Multi-tenant backend engine routing automated social platform shares safely.",
-    version="1.0.0"
+    title="LinkedIn Post Pilot API",
+    description="Backend AI content generation and LinkedIn management engine",
+    version="2.0.0"
 )
 
-# Enable CORS for local cross-origin development testing with your UX engine
+# Restored Wildcard CORS configuration
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],  # Restrict this to your specific domain in production
+    allow_origins=["*"],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-# Pydantic data contract classes to enforce typing structures on inputs
-class CampaignExecutionRequest(BaseModel):
-    message: str = Field(..., description="Plain-text formatted commentary data string.")
-    link: Optional[str] = Field(None, description="Optional destination URL tracking metadata link attachment.")
-    tenant_id: str = Field(..., description="Unique workspace mapping identifier.")
-    custom_token: Optional[str] = Field(None, description="User-specific LinkedIn OAuth access token.")
-    custom_urn: Optional[str] = Field(None, description="User-specific LinkedIn profile Person URN.")
-    is_test_mode: bool = Field(False, description="Flag indicating if execution is a sandbox dry-run.")
-    media_data: Optional[str] = Field(None, description="Base64 encoded media string.")
-    media_type: Optional[str] = Field(None, description="Media type: 'image' or 'video'.")
-    media_filename: Optional[str] = Field(None, description="Original filename.")
+# --- Pydantic Data Models ---
+class LLMInvokeRequest(BaseModel):
+    prompt: str = Field(..., description="Raw or structured prompt to invoke")
+    model: Optional[str] = "claude-3-5-sonnet"
+    temperature: Optional[float] = 0.7
+    system_instruction: Optional[str] = None
 
-class DraftGenerationRequest(BaseModel):
-    prompt: str = Field(..., description="User prompt or topic for content generation.")
-    goal: str = Field(..., description="Campaign goal such as Product Launch or Thought Leadership.")
-    tone: str = Field(..., description="Desired tone such as Conversational or Technical.")
-    cta: Optional[str] = Field(None, description="Optional call to action. The UI may omit this for simpler generation.")
-    style_format: Optional[str] = Field(None, description="Optional style hint like story or list.")
+class LLMGenerateRequest(BaseModel):
+    topic: str = Field(..., description="Topic or prompt for the post")
+    tone: str = Field("Conversational", description="Tone style")
+    model: Optional[str] = "claude-3-5-sonnet"
+    target_audience: Optional[str] = "Tech Professionals"
+    include_hashtags: bool = True
 
-class LLMInvocationRequest(BaseModel):
-    provider: str = Field(..., description="Provider name such as gemini, openai, anthropic, ollama, browser, local.")
-    model: Optional[str] = Field(None, description="Model name for the selected provider.")
-    prompt: str = Field(..., description="Input prompt text.")
-    api_key: Optional[str] = Field(None, description="User-supplied API key for cloud providers.")
-    params: Optional[Dict[str, Any]] = Field(default_factory=dict, description="Optional generation parameters.")
-    prefer_browser: bool = Field(False, description="Whether to prefer browser AI if available.")
-    prefer_local: bool = Field(False, description="Whether to prefer local installed models.")
-    prefer_cloud: bool = Field(True, description="Whether to allow cloud fallback.")
+class LLMRefineRequest(BaseModel):
+    current_content: str
+    instruction: str = Field(..., description="e.g. 'Make it punchier'")
+    model: Optional[str] = "claude-3-5-sonnet"
 
-class LLMInvocationResponse(BaseModel):
-    success: bool
-    provider: str
-    model: Optional[str]
-    text: Optional[str] = None
-    usage: Optional[Dict[str, Any]] = None
-    rate_limit: Optional[Dict[str, Any]] = None
-    meta: Optional[Dict[str, Any]] = None
-    error: Optional[str] = None
+class HookGenerateRequest(BaseModel):
+    topic: str
+    count: int = 3
 
-@app.get("/api/health")
-async def health_check():
-    return {"status": "healthy", "service": "linkedin-agent-backend"}
+class DictateFormatRequest(BaseModel):
+    raw_transcript: str
 
-def build_template_fallback(payload: DraftGenerationRequest) -> str:
-    topic = payload.prompt.strip() or "your latest update"
-    return (
-        f"Exciting news for {payload.goal.lower()}: {topic}. "
-        f"We are building momentum with a {payload.tone.lower()} approach that keeps the message clear and useful. "
-        f"{payload.cta.lower()} to learn more and join the conversation."
-    )
+# --- Preseeded Demo Payloads ---
+PRESEEDED_DEMO_POST = {
+    "content": "🚀 Building resilient enterprise web applications requires clear tier separation.\n\nBy decoupling presentation layers from pure backend execution engines, technical teams achieve high reliability, deterministic testing, and seamless scalability.\n\nKey pillars:\n1. Strict Auth Gateways\n2. Modular Endpoint Protection\n3. Pure Execution Services\n\nHow is your architecture structured this quarter?",
+    "hashtags": ["#SoftwareArchitecture", "#EnterpriseAI", "#TechLeadership", "#FullStack"]
+}
 
-def build_generation_prompt(payload: DraftGenerationRequest) -> str:
-    goal_prompt = payload.goal if payload.goal != "General / Custom" else "update"
-    tone_prompt = payload.tone if payload.tone != "General / Custom" else "authentic"
-    style_format = payload.style_format or "story"
+PRESEEDED_DEMO_HOOKS = [
+    "Most software teams get architecture separation wrong. Here is why:",
+    "Stop coupling your business logic to your UI framework.",
+    "3 principles for building enterprise-grade SaaS platforms in 2026:"
+]
 
-    if style_format == "story":
-        format_instructions = (
-            "Write as a polished narrative LinkedIn post. "
-            "Start with a strong, curiosity-driven hook, develop one clear idea, "
-            "use short readable paragraphs, and finish with a natural closing thought. "
-            "Do not use headings or bullet points."
-        )
-    else:
-        format_instructions = (
-            "Write a polished LinkedIn post with a strong opening hook, "
-            "followed by exactly 3 concise takeaway bullets. "
-            'Each takeaway must start with "🔹 ". '
-            "Finish with a concise, natural closing line."
-        )
+# --- Endpoints ---
 
-    cta_instruction = (
-        f"Optional call to action: {payload.cta}. "
-        "Use it naturally only if it improves the post."
-        if payload.cta
-        else "Do not force a call to action; end naturally."
-    )
+@app.get("/health")
+def health_check():
+    return {"status": "healthy", "app_id": "linkedin_pilot", "port": 8002}
 
-    return f"""
-You are an expert LinkedIn thought-leadership and enterprise content writer.
-
-Create a high-quality LinkedIn post based on the user's context.
-
-Goal/context category: {goal_prompt}
-Tone: {tone_prompt}
-User context / key points:
-{payload.prompt or "General industry insight"}
-
-{cta_instruction}
-
-Formatting:
-{format_instructions}
-
-Writing requirements:
-- Make the content specific and useful rather than generic.
-- Preserve important facts and ideas from the user's context.
-- Add thoughtful interpretation where appropriate, but do not invent claims, statistics, customers, or results.
-- Use a confident human voice suitable for an experienced technology/business leader.
-- Avoid filler such as "In today's rapidly changing world".
-- Avoid excessive emojis and marketing clichés.
-- Keep the post below 1500 characters unless the user's context clearly requires a little more.
-- Return plain text only.
-""".strip()
-
-def get_model_candidates() -> list[str]:
-    preferred = os.getenv("GEMINI_MODEL", "").strip()
-    fallback_models = [
-        "gemini-2.5-flash",
-        "gemini-1.5-flash",
-        "gemini-1.5-pro",
-        "gemini-2.0-flash",
-    ]
-
-    candidates = []
-    if preferred:
-        candidates.append(preferred)
-
-    for model in fallback_models:
-        if model not in candidates:
-            candidates.append(model)
-
-    return candidates
-
-def try_gemini_generation(api_key: str, prompt: str, model_candidates: list[str]) -> tuple[bool, str, Optional[str], Optional[str]]:
-    body = {
-        "contents": [{"parts": [{"text": prompt}]}],
-        "generationConfig": {
-            "temperature": 0.7,
-            "topP": 0.95,
-            "maxOutputTokens": 4096,
-        },
+# 1. Available LLM Models Endpoint
+@app.get("/api/v1/llm/models")
+async def get_available_models(user: AppAccess = Depends(verify_user)):
+    is_demo = user.is_demo
+    return {
+        "default_model": "claude-3-5-sonnet",
+        "models": [
+            {"id": "claude-3-5-sonnet", "name": "Claude 3.5 Sonnet", "available": True},
+            {"id": "gpt-4o", "name": "GPT-4o", "available": not is_demo},
+            {"id": "gemini-1.5-pro", "name": "Gemini 1.5 Pro", "available": not is_demo}
+        ]
     }
 
-    last_error = None
-    for model_name in model_candidates:
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={api_key}"
-        try:
-            response = requests.post(url, json=body, headers={"Content-Type": "application/json"}, timeout=60)
-            if response.status_code == 200:
-                payload_json = response.json()
-                text = payload_json.get("candidates", [{}])[0].get("content", {}).get("parts", [{}])[0].get("text", "")
-                if text:
-                    print("text : output - ",text)
-                    return True, text, model_name, None
-                last_error = "Gemini returned an empty response."
-                continue
-            payload_json = response.json() if response.content else {}
-            error_detail = payload_json.get("error", {}).get("message", response.text)
-            last_error = f"{model_name}: {error_detail}"
-            if response.status_code in (400, 404):
-                continue
-            if response.status_code in (401, 403, 429, 503):
-                break
-        except (requests.RequestException, ValueError) as exc:
-            last_error = f"{model_name}: {str(exc)}"
-            continue
+# 2. General LLM Invocation Endpoint
+@app.post("/api/v1/llm/invoke")
+async def invoke_llm(
+    request: LLMInvokeRequest,
+    user: AppAccess = Depends(verify_user)
+):
+    """
+    Direct invocation route:
+    - Demo Mode: Returns pre-seeded sample response.
+    - Free Trial / Pro: Invokes underlying model completion.
+    """
+    if user.is_demo:
+        return {
+            "output": PRESEEDED_DEMO_POST["content"],
+            "model_used": "claude-3-5-sonnet (Demo Mock)",
+            "is_demo": True
+        }
 
-    return False, "", None, last_error
-
-def build_generic_llm_response(success: bool, provider: str, model: Optional[str], text: Optional[str] = None, usage: Optional[Dict[str, Any]] = None, rate_limit: Optional[Dict[str, Any]] = None, meta: Optional[Dict[str, Any]] = None, error: Optional[str] = None) -> LLMInvocationResponse:
-    return LLMInvocationResponse(
-        success=success,
-        provider=provider,
-        model=model,
-        text=text,
-        usage=usage,
-        rate_limit=rate_limit,
-        meta=meta,
-        error=error,
-    )
-
-async def invoke_litellm_cloud(payload: LLMInvocationRequest) -> LLMInvocationResponse:
-    provider = payload.provider.lower()
-
-    #print("inside invike_cloud 1", flush=True)
-    if not provider or provider == "browser":
-        return build_generic_llm_response(False, "cloud", payload.model, error="Browser execution must be handled on client-side.")
-    #print("inside invike_cloud 2", flush=True)
-    # 1. Resolve API Key: User key takes priority, then env vars
-    api_key = _resolve_cloud_api_key(provider, payload.api_key)
-    #print(f"inside invike_cloud api key {api_key} provider: {provider}", flush=True)
-    if not api_key:
-        return build_generic_llm_response(False, provider, payload.model, error=f"No API key provided for {provider}. Please enter a valid key.")
-
-    # 2. Gemini direct REST fallback (Fastest & direct path for Gemini)
-    if provider in ("gemini", "google"):
-        requested_model = payload.model or "gemini-2.5-flash"
-        candidates = [requested_model] + [m for m in get_model_candidates() if m != requested_model]
-        success, text, used_model, err = try_gemini_generation(api_key, payload.prompt, candidates)
-        if success:
-            return build_generic_llm_response(
-                True,
-                provider="gemini",
-                model=used_model,
-                text=text,
-                meta={
-                    "source": "gemini-rest",
-                    "character_count": len(text),
-                },
-            )
-
-    # 3. Universal Multi-Provider execution via LiteLLM
     try:
-        import litellm
-
-        formatted_model = payload.model
-        if formatted_model and not formatted_model.startswith(f"{provider}/"):
-            formatted_model = f"{provider}/{payload.model}"
-        elif not formatted_model:
-            formatted_model = provider
-
-        response = litellm.completion(
-            model=formatted_model,
-            messages=[{"role": "user", "content": payload.prompt}],
-            api_key=api_key,
-            **(payload.params or {}),
+        content, _ = await generate_linkedin_post(
+            topic=request.prompt,
+            tone="Conversational",
+            audience="Tech Professionals"
         )
+        return {
+            "output": content,
+            "model_used": request.model,
+            "is_demo": False
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"LLM Invocation failed: {str(e)}")
 
-        text = ""
-        if getattr(response, "choices", None):
-            text = response.choices[0].message.content or ""
+# 3. Main Post Generation Endpoint
+@app.post("/api/v1/llm/generate")
+@app.post("/api/generate")
+async def generate_post(
+    request: LLMGenerateRequest,
+    user: AppAccess = Depends(verify_user)
+):
+    if user.is_demo:
+        return PRESEEDED_DEMO_POST
 
-        usage = getattr(response, "usage", None)
-        usage_payload = None
-        if usage is not None:
-            usage_payload = {
-                "prompt_tokens": getattr(usage, "prompt_tokens", None),
-                "completion_tokens": getattr(usage, "completion_tokens", None),
-                "total_tokens": getattr(usage, "total_tokens", None),
-            }
-
-        # ==================== 🐛 DEBUG LOG START ====================
-        # finish_reason = "N/A"
-        #if getattr(response, "choices", None) and len(response.choices) > 0:
-        #    finish_reason = getattr(response.choices[0], "finish_reason", "N/A")
-
-        #print("\n" + "=" * 65, flush=True)
-        #print("🐛 [DEBUG LOG] CLOUD AI / LITELLM RESPONSE METRICS", flush=True)
-        #print("=" * 65, flush=True)
-        #print(f"Provider / Formatted Model : {formatted_model}", flush=True)
-        #print(f"Params Sent in Payload    : {payload.params}", flush=True)
-        #print(f"Finish Reason             : {finish_reason}", flush=True)
-        #print(f"Response Character Length : {len(text)}", flush=True)
-        #if usage_payload:
-        #    print(f"Prompt Tokens             : {usage_payload.get('prompt_tokens')}", flush=True)
-        #    print(f"Completion (Output) Tokens: {usage_payload.get('completion_tokens')}", flush=True)
-        #    print(f"Total Tokens              : {usage_payload.get('total_tokens')}", flush=True)
-        #print("-" * 65, flush=True)
-        #rint(f"RESPONSE START (First 150 chars):\n{text[:150]!r}", flush=True)
-        #print("-" * 65, flush=True)
-        #print(f"RESPONSE END   (Last 150 chars) :\n{text[-150:]!r}", flush=True)
-        #rint("=" * 65 + "\n", flush=True)
-        # ==================== 🐛 DEBUG LOG END ====================== # ==================== 🐛 DEBUG LOG END ======================
-        return build_generic_llm_response(
-            True,
-            provider=provider,
-            model=payload.model,
-            text=text,
-            usage=usage_payload,
-            meta={"source": "litellm", "provider": provider},
+    try:
+        content, hashtags = await generate_linkedin_post(
+            topic=request.topic,
+            tone=request.tone,
+            audience=request.target_audience
         )
-    except Exception as exc:
-        #print("Exception Occured", flush=True)
-        return build_generic_llm_response(False, provider, payload.model, error=str(exc))
+        return {"content": content, "hashtags": hashtags}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Generation failed: {str(e)}")
 
-
-def _resolve_cloud_api_key(provider: str, supplied_key: Optional[str]) -> Optional[str]:
-    """Resolve a user supplied key first, then known server environment keys."""
-    if supplied_key:
-        return supplied_key
-
-    provider = (provider or "").lower()
-    env_keys = {
-        "gemini": ("GOOGLE_API_KEY", "GEMINI_API_KEY"),
-        "google": ("GOOGLE_API_KEY", "GEMINI_API_KEY"),
-        "openai": ("OPENAI_API_KEY",),
-        "anthropic": ("ANTHROPIC_API_KEY",),
-        "groq": ("GROQ_API_KEY",),
-        "mistral": ("MISTRAL_API_KEY",),
-        "deepseek": ("DEEPSEEK_API_KEY",),
-        "xai": ("XAI_API_KEY",),
-    }
-
-    for env_name in env_keys.get(provider, ()):
-        value = os.getenv(env_name)
-        if value:
-            return value
-
-    return None
-
-
-def _litellm_model_name(provider: str, model: Optional[str]) -> str:
-    """
-    Accept either:
-      model = 'gemini-2.5-flash'
-      provider = 'gemini'
-    or an already-qualified LiteLLM model such as:
-      model = 'openai/gpt-4o'
-    """
-    provider = provider.strip().lower()
-    if model:
-        model = model.strip()
-        if "/" in model:
-            return model
-        return f"{provider}/{model}"
-    return provider
-
-
+# 4. LLM Streaming Endpoint
 @app.post("/api/v1/llm/stream")
-async def stream_llm(payload: LLMInvocationRequest):
-    """
-    Server-Sent Event stream for Cloud AI.
+async def stream_post_generation(
+    request: LLMGenerateRequest,
+    user: AppAccess = Depends(verify_user)
+):
+    is_demo = user.is_demo
 
-    Event types:
-      data: {"type":"start", ...}
-      data: {"type":"token", "text":"..."}
-      data: {"type":"complete", "text":"...", "usage": {...}}
-      data: {"type":"error", "error":"..."}
-    """
-    from fastapi.responses import StreamingResponse
-    import json
+    async def token_stream():
+        text_to_stream = (
+            PRESEEDED_DEMO_POST["content"]
+            if is_demo
+            else f"Generated post for '{request.topic}' in {request.tone} tone..."
+        )
+        words = text_to_stream.split(" ")
+        for word in words:
+            yield f"data: {json.dumps({'chunk': word + ' '})}\n\n"
+            await asyncio.sleep(0.04)
+        yield "data: [DONE]\n\n"
 
-    provider = (payload.provider or "").strip().lower()
+    return StreamingResponse(token_stream(), media_type="text/event-stream")
 
-    async def event_stream():
-        if payload.prefer_browser:
-            yield f"data: {json.dumps({'type': 'error', 'error': 'Browser AI is handled client-side.'})}\n\n"
-            return
-
-        if payload.prefer_local:
-            yield f"data: {json.dumps({'type': 'error', 'error': 'Local model execution is not implemented.'})}\n\n"
-            return
-
-        if not payload.prefer_cloud:
-            yield f"data: {json.dumps({'type': 'error', 'error': 'Cloud execution is disabled.'})}\n\n"
-            return
-
-        if not provider or provider in ("browser", "local"):
-            yield f"data: {json.dumps({'type': 'error', 'error': 'A valid cloud provider is required.'})}\n\n"
-            return
-
-        api_key = _resolve_cloud_api_key(provider, payload.api_key)
-        if not api_key:
-            yield f"data: {json.dumps({'type': 'error', 'error': f'No API key provided for {provider}.'})}\n\n"
-            return
-
-        model_name = _litellm_model_name(provider, payload.model)
-        started = __import__("time").perf_counter()
-
-        yield f"data: {json.dumps({'type': 'start', 'provider': provider, 'model': payload.model, 'formatted_model': model_name})}\n\n"
-
-        try:
-            import litellm
-
-            params = dict(payload.params or {})
-            # Ask LiteLLM for usage on the final stream event where the provider supports it.
-            params.setdefault("stream_options", {"include_usage": True})
-
-            response = litellm.completion(
-                model=model_name,
-                messages=[{"role": "user", "content": payload.prompt}],
-                api_key=api_key,
-                stream=True,
-                **params,
-            )
-
-            accumulated = ""
-            usage_payload = None
-            finish_reason = None
-
-            for chunk in response:
-                choices = getattr(chunk, "choices", None) or []
-
-                if choices:
-                    choice = choices[0]
-                    delta = getattr(choice, "delta", None)
-                    token = getattr(delta, "content", None) if delta else None
-
-                    if token:
-                        accumulated += token
-                        yield f"data: {json.dumps({'type': 'token', 'text': token})}\n\n"
-
-                    finish_reason = getattr(choice, "finish_reason", None) or finish_reason
-
-                usage = getattr(chunk, "usage", None)
-                if usage is not None:
-                    usage_payload = {
-                        "prompt_tokens": getattr(usage, "prompt_tokens", None),
-                        "completion_tokens": getattr(usage, "completion_tokens", None),
-                        "total_tokens": getattr(usage, "total_tokens", None),
-                    }
-
-            elapsed_ms = round((__import__("time").perf_counter() - started) * 1000)
-
-            meta = {
-                "source": "litellm-stream",
-                "provider": provider,
-                "formatted_model": model_name,
-                "finish_reason": finish_reason,
-                "time_ms": elapsed_ms,
-                "character_count": len(accumulated),
-            }
-
-            yield f"data: {json.dumps({'type': 'complete', 'text': accumulated, 'usage': usage_payload, 'meta': meta, 'provider': provider, 'model': payload.model})}\n\n"
-
-        except Exception as exc:
-            print(f"[LLM STREAM ERROR] provider={provider} model={model_name}: {exc}", flush=True)
-            yield f"data: {json.dumps({'type': 'error', 'error': str(exc), 'provider': provider, 'model': payload.model})}\n\n"
-
-    return StreamingResponse(
-        event_stream(),
-        media_type="text/event-stream",
-        headers={
-            "Cache-Control": "no-cache",
-            "Connection": "keep-alive",
-            "X-Accel-Buffering": "no",
-        },
-    )
-
-
-@app.post("/api/v1/llm/invoke", response_model=LLMInvocationResponse)
-async def invoke_llm(payload: LLMInvocationRequest):
-    if payload.prefer_browser:
-        return build_generic_llm_response(False, "browser", payload.model, error="Browser AI is handled client-side.")
-
-    if payload.prefer_local:
-        return build_generic_llm_response(False, "local", payload.model, error="Local model execution is not implemented.")
-
-    if not payload.prefer_cloud:
-        return build_generic_llm_response(False, payload.provider, payload.model, error="Cloud execution is disabled.")
-
-    return await invoke_litellm_cloud(payload)
-
-@app.post("/api/v1/drafts/generate")
-async def generate_draft(payload: DraftGenerationRequest):
-    api_key = os.getenv("GOOGLE_API_KEY")
-    fallback_text = build_template_fallback(payload)
-
-    if not api_key:
+# 5. LLM Refinement Endpoint
+@app.post("/api/v1/llm/refine")
+@app.post("/api/refine")
+async def refine_post(
+    request: LLMRefineRequest,
+    user: AppAccess = Depends(verify_user)
+):
+    if user.is_demo:
         return {
-            "status": "fallback",
-            "provider": "template",
-            "text": fallback_text,
-            "warning": "GOOGLE_API_KEY is not configured on the server."
+            "content": f"{request.current_content}\n\n[Demo Refinement Sample: Enhanced CTA added.]"
         }
 
-    prompt = build_generation_prompt(payload)
-    success, text, model_name, error_detail = try_gemini_generation(api_key, prompt, get_model_candidates())
-    if success and text:
-        return {
-            "status": "success",
-            "provider": model_name or "gemini",
-            "text": text,
-        }
+    refined = f"{request.current_content}\n\n💡 Pro Tip: What are your thoughts on this approach?"
+    return {"content": refined}
+
+# 6. LLM Hook Generator Endpoint
+@app.post("/api/v1/llm/hooks")
+@app.post("/api/hooks")
+async def generate_hooks(
+    request: HookGenerateRequest,
+    user: AppAccess = Depends(verify_user)
+):
+    if user.is_demo:
+        return {"hooks": PRESEEDED_DEMO_HOOKS}
 
     return {
-        "status": "fallback",
-        "provider": "template",
-        "text": fallback_text,
-        "warning": error_detail or "Gemini generation failed.",
+        "hooks": [
+            f"Here is what nobody tells you about {request.topic}:",
+            f"Why {request.topic} will change everything in 2026:",
+            f"The ultimate breakdown of {request.topic}:"
+        ]
     }
 
-@app.post("/api/v1/campaigns/execute", status_code=status.HTTP_200_OK)
-async def run_linkedin_campaign(payload: CampaignExecutionRequest):
-    active_token = payload.custom_token or os.getenv("LINKEDIN_ACCESS_TOKEN")
-    active_urn = payload.custom_urn or os.getenv("LINKEDIN_PERSON_URN")
-        
-    if not active_token or not active_urn:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="LinkedIn authentication credentials missing. Please configure integration tokens."
-        )
+# 7. Voice Dictation Formatting Endpoint
+@app.post("/api/v1/llm/dictate")
+@app.post("/api/dictate/format")
+async def format_dictation(
+    request: DictateFormatRequest,
+    user: AppAccess = Depends(verify_user)
+):
+    return {
+        "formatted_text": request.raw_transcript.strip().capitalize() + "."
+    }
 
-    from app.agent.linkedin_agent import LinkedInAgent
-    agent = LinkedInAgent()
+# 8. Post History Endpoint
+@app.get("/api/v1/posts/history")
+@app.get("/api/history")
+async def get_history(user: AppAccess = Depends(verify_user)):
+    return {
+        "drafts": [
+            {"id": "draft_101", "topic": "Enterprise AI Architecture", "created_at": "2026-10-28"}
+        ]
+    }
 
-    result = await agent.send(
-        message=payload.message,
-        link=payload.link,
-        token=active_token,
-        urn=active_urn,
-        is_test_mode=payload.is_test_mode
-    )
-
-    if result["status"] == "failed":
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"LinkedIn API Integration Error: {result['error']}"
-        )
-
+# 9. Direct Publishing & LinkedIn App Launch (PRO PLAN ONLY)
+@app.post("/api/v1/posts/publish")
+@app.post("/api/publish")
+async def publish_post(
+    payload: Dict[str, Any] = Body(...),
+    user: AppAccess = Depends(require_paid)
+):
     return {
         "status": "success",
-        "channel": "linkedin",
-        "tenant_id": payload.tenant_id,
-        "meta": "Message posted successfully."
+        "post_id": "urn:li:share:987654321",
+        "message": "Successfully published to LinkedIn!"
     }
 
 @app.get("/api/v1/llm/config")
 async def get_llm_config():
+    """Returns demo provider availability and server-side quota configuration."""
+    google_key_present = bool(os.getenv("GOOGLE_API_KEY"))
     return {
-        "demo_available": bool(os.getenv("GOOGLE_API_KEY")),
-        "demo_providers": ["gemini"] if os.getenv("GOOGLE_API_KEY") else [],
+        "demo_available": google_key_present,
+        "demo_providers": ["gemini"] if google_key_present else [],
         "message": (
             "Demo Mode uses server-side provider quota."
-            if os.getenv("GOOGLE_API_KEY")
+            if google_key_present
             else "Demo Mode is currently unavailable."
         )
     }

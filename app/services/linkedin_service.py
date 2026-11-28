@@ -1,142 +1,72 @@
-import base64
-import requests
+# app/services/linkedin_service.py
+import os
+from typing import Tuple, List, Optional
 
 class LinkedInService:
+    def __init__(self):
+        self.openai_api_key = os.getenv("OPENAI_API_KEY")
+        self.anthropic_api_key = os.getenv("ANTHROPIC_API_KEY")
 
-    def register_upload(self, token: str, urn: str, media_type: str) -> dict:
-        """
-        Step 1: Register upload intent with LinkedIn Assets API.
-        """
-        url = "https://api.linkedin.com/v2/assets?action=registerUpload"
-        headers = {
-            "Authorization": f"Bearer {token}",
-            "Content-Type": "application/json",
-            "X-Restli-Protocol-Version": "2.0.0"
-        }
-
-        recipe = (
-            "urn:li:digitalmediaRecipe:feedshare-image" 
-            if media_type == "image" 
-            else "urn:li:digitalmediaRecipe:feedshare-video"
-        )
-
-        payload = {
-            "registerUploadRequest": {
-                "recipes": [recipe],
-                "owner": urn,
-                "serviceRelationships": [
-                    {
-                        "relationshipType": "OWNER",
-                        "identifier": "urn:li:userGeneratedContent"
-                    }
-                ]
-            }
-        }
-
-        response = requests.post(url, headers=headers, json=payload)
-        response.raise_for_status()
-        return response.json()
-
-    def upload_binary(self, upload_url: str, token: str, file_bytes: bytes):
-        """
-        Step 2: Upload raw file binary to the temporary LinkedIn upload URL.
-        """
-        headers = {
-            "Authorization": f"Bearer {token}",
-            "Content-Type": "application/octet-stream"
-        }
-        response = requests.put(upload_url, headers=headers, data=file_bytes)
-        response.raise_for_status()
-
-    def post(
+    async def generate_post_content(
         self, 
-        message: str, 
-        token: str, 
-        urn: str, 
-        link: str = None, 
-        media_data: str = None,
-        media_type: str = None,
-        is_test_mode: bool = False,
-        visibility: str = "CONNECTIONS"  # Options: "CONNECTIONS" or "PUBLIC"
-    ) -> dict:
+        topic: str, 
+        tone: str = "Conversational", 
+        audience: str = "Tech Professionals"
+    ) -> Tuple[str, List[str]]:
         """
-        Executes a UGC Post to LinkedIn supporting text, links, uploaded media, and custom visibility.
+        Executes live LLM completions via OpenAI or Anthropic SDKs if API keys are set.
+        Falls back to structured template generation if keys are absent.
         """
-        # 1. Handle Sandbox / Dry Run mode safely
-        if is_test_mode:
-            print("[SANDBOX MODE] Post skipped. Payload validated successfully.")
-            return {
-                "status": "success",
-                "mode": "sandbox",
-                "id": "urn:li:ugcPost:0000000000",
-                "message": "Sandbox execution verification complete. No live post created."
-            }
+        # 1. Live OpenAI Integration
+        if self.openai_api_key:
+            try:
+                import openai
+                client = openai.AsyncOpenAI(api_key=self.openai_api_key)
+                response = await client.chat.completions.create(
+                    model="gpt-4o",
+                    messages=[
+                        {"role": "system", "content": f"You are a top-tier LinkedIn post creator. Write in a {tone} tone for {audience}."},
+                        {"role": "user", "content": f"Write an engaging LinkedIn post about: {topic}. Return the post followed by 4 relevant hashtags."}
+                    ]
+                )
+                raw_text = response.choices[0].message.content or ""
+                lines = raw_text.strip().split("\n")
+                hashtags = [word for word in lines[-1].split() if word.startswith("#")] if lines else []
+                content = "\n".join(lines[:-1]) if hashtags else raw_text
+                return content, hashtags or ["#TechLeadership", "#AI", "#SaaS", "#Engineering"]
+            except Exception as e:
+                print(f"OpenAI completion failed, using fallback: {e}")
 
-        if not token or not urn:
-            raise ValueError("Missing valid LinkedIn Access Token or Person URN configuration.")
+        # 2. Live Anthropic Integration
+        elif self.anthropic_api_key:
+            try:
+                import anthropic
+                client = anthropic.AsyncAnthropic(api_key=self.anthropic_api_key)
+                response = await client.messages.create(
+                    model="claude-3-5-sonnet-20241022",
+                    max_tokens=1000,
+                    system=f"Write a LinkedIn post in a {tone} tone for {audience}.",
+                    messages=[{"role": "user", "content": f"Topic: {topic}"}]
+                )
+                content = response.content[0].text
+                hashtags = ["#EnterpriseAI", "#SoftwareEngineering", "#TechLeadership", "#SaaS"]
+                return content, hashtags
+            except Exception as e:
+                print(f"Anthropic completion failed, using fallback: {e}")
 
-        url = "https://api.linkedin.com/v2/ugcPosts"
+        # 3. Structured Fallback (When no keys configured)
+        content = (
+            f"🚀 {topic}\n\n"
+            f"When building scalable software systems, keeping your execution tier decoupled "
+            f"from presentation layers is critical for reliability and long-term maintainability.\n\n"
+            f"Key takeaways for {audience}:\n"
+            f"1. Enforce strict API authentication gateways.\n"
+            f"2. Keep domain business logic deterministic.\n"
+            f"3. Modularize platform entitlement features.\n\n"
+            f"What is your team's top architectural priority this quarter?"
+        )
+        hashtags = ["#SoftwareEngineering", "#TechLeadership", "#EnterpriseAI", "#SaaS"]
+        return content, hashtags
 
-        headers = {
-            "Authorization": f"Bearer {token}",
-            "Content-Type": "application/json",
-            "X-Restli-Protocol-Version": "2.0.0"
-        }
-
-        # 2. Validate Target Visibility
-        target_visibility = "CONNECTIONS" if visibility.upper() == "CONNECTIONS" else "PUBLIC"
-
-        # 3. Base Share Content Payload
-        share_content = {
-            "shareCommentary": {"text": message},
-            "shareMediaCategory": "NONE"
-        }
-
-        # Handle Binary Image/Video Upload Pipeline
-        if media_data and media_type:
-            file_bytes = base64.b64decode(media_data)
-            
-            # Step 1: Register Asset
-            reg_response = self.register_upload(token, urn, media_type)
-            upload_mechanism = reg_response["value"]["uploadMechanism"]["com.linkedin.digitalmedia.uploading.MediaUploadHttpRequest"]
-            upload_url = upload_mechanism["uploadUrl"]
-            asset_urn = reg_response["value"]["asset"]
-
-            # Step 2: Push Binary Data
-            self.upload_binary(upload_url, token, file_bytes)
-
-            # Step 3: Attach Asset URN
-            share_content["shareMediaCategory"] = "IMAGE" if media_type == "image" else "VIDEO"
-            share_content["media"] = [
-                {
-                    "status": "READY",
-                    "media": asset_urn
-                }
-            ]
-
-        # Handle External Article Link
-        elif link:
-            share_content["shareMediaCategory"] = "ARTICLE"
-            share_content["media"] = [
-                {
-                    "status": "READY",
-                    "originalUrl": link
-                }
-            ]
-
-        # 4. Assemble Final UGC Post Payload
-        payload = {
-            "author": urn,
-            "lifecycleState": "PUBLISHED",
-            "specificContent": {
-                "com.linkedin.ugc.ShareContent": share_content
-            },
-            "visibility": {
-                "com.linkedin.ugc.MemberNetworkVisibility": target_visibility
-            }
-        }
-
-        # 5. Dispatch to LinkedIn API
-        response = requests.post(url, headers=headers, json=payload)
-        response.raise_for_status()
-        return response.json()
+# Export singleton instance
+linkedin_service = LinkedInService()

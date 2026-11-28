@@ -1,20 +1,17 @@
-from app.services.linkedin_service import LinkedInService
+# app/agent/linkedin_agent.py
+from typing import Tuple, List, Optional
+from app.services.linkedin_service import linkedin_service
 
-class LinkedInAgent:
-
-    def __init__(self):
-        self.service = LinkedInService()
-
-    async def send(self, message: str, token: str, urn: str, link: str = None, is_test_mode: bool = False) -> dict:
-        """
-        Asynchronously handles sending messages by routing contextual tokens down to the core service.
-        """
-        try:
-            self.service.post(message=message, token=token, urn=urn, link=link, is_test_mode=is_test_mode)
-            return {"status": "sent"}
-            
-        except Exception as e:
-            return {
-                "status": "failed",
-                "error": str(e)
-            }
+async def generate_linkedin_post(
+    topic: str, 
+    tone: str = "Conversational", 
+    audience: Optional[str] = "Tech Professionals"
+) -> Tuple[str, List[str]]:
+    """
+    Agent route called directly by FastAPI endpoint handlers in app/main.py.
+    """
+    return await linkedin_service.generate_post_content(
+        topic=topic,
+        tone=tone,
+        audience=audience or "Tech Professionals"
+    )
