@@ -1,3 +1,4 @@
+import { deploymentMode } from '@sunarc/platform-ui';
 import { appDefaults } from '../app.config';
 
 declare global {
@@ -15,7 +16,13 @@ export function env(...keys: string[]): string | undefined {
   }
 }
 
-export const APP_ID = env('VITE_APP_ID', 'VITE_APPLICATION_CODE') || appDefaults.id;
+export const DEPLOYMENT_MODE = deploymentMode(env('VITE_DEPLOYMENT_MODE'));
+export const SIGN_IN_HELP_URL = env('VITE_SIGN_IN_HELP_URL');
+
+const configuredAppId = env('VITE_APP_ID', 'VITE_APPLICATION_CODE')?.toLowerCase();
+export const APP_ID = configuredAppId === 'linkedin_postpilot' || configuredAppId === 'linkedin_post_pilot'
+  ? appDefaults.id
+  : configuredAppId || appDefaults.id;
 export const APPLICATION_CODE = APP_ID;
 export const APP_NAME = env('VITE_APP_NAME') || appDefaults.name;
 export const AUTH_LOGO_URL = env('VITE_AUTH_LOGO_URL') || '/brand/logo.svg';

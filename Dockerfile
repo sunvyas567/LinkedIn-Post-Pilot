@@ -1,6 +1,7 @@
 FROM node:22-alpine AS build
 WORKDIR /frontend
 COPY package.json package-lock.json ./
+COPY vendor/platform-ui/ ./vendor/platform-ui/
 RUN npm ci
 COPY . .
 RUN npm run build

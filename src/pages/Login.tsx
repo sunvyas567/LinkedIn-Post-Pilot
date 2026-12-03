@@ -1,9 +1,10 @@
+import { DeploymentSignInNotice } from '@sunarc/platform-ui';
 import { useEffect, useState } from 'react';
 import type { FormEvent } from 'react';
 import { Link, Navigate, useLocation, useNavigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 import { getSsoConfig, requireToken, signIn } from '../platform/api';
-import { SAAS_API_BASE_URL } from '../platform/config';
+import { DEPLOYMENT_MODE, SAAS_API_BASE_URL, SIGN_IN_HELP_URL } from '../platform/config';
 import AuthFrame from '../components/auth/AuthFrame';
 
 const ssoErrors: Record<string, string> = {
@@ -33,8 +34,8 @@ export default function Login({ onSuccess }: { onSuccess?: () => void }) {
       await login(requireToken(await signIn(String(form.get('email')).trim(), String(form.get('password')))));
       onSuccess?.();
       navigate(location.state?.from || '/', { replace: true });
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Sign-in failed.');
+    } catch {
+      setError('Unable to sign in. Check your credentials or contact your administrator.');
     } finally {
       setBusy(false);
     }
@@ -57,6 +58,7 @@ export default function Login({ onSuccess }: { onSuccess?: () => void }) {
   return (
     <AuthFrame compact={Boolean(onSuccess)}>
       <h1>Sign in</h1>
+      <DeploymentSignInNotice mode={DEPLOYMENT_MODE} helpUrl={SIGN_IN_HELP_URL} />
       {(error || code) && <p role="alert">{error || ssoErrors[code || ''] || 'Corporate SSO sign-in failed.'}</p>}
       {sso?.sso_enabled && <a className="auth-sso" href={`${SAAS_API_BASE_URL}/api/v1/auth/sso/login`}>Sign in with {sso.provider_name || 'Corporate SSO'}</a>}
       <form onSubmit={submit}>

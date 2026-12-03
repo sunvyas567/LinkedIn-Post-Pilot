@@ -1,4 +1,3 @@
-import { APP_API_BASE_URL } from '../../../platform/config';
 declare global {
   var LanguageModel: any;
   interface Window {
@@ -9,10 +8,12 @@ declare global {
   }
 }
 // Add these 2 imports to the top of your original 2000-line file:
+import { AnalysisModePicker, CloudAnalysisConsent, type AnalysisMode } from '@sunarc/platform-ui';
+import { DEPLOYMENT_MODE } from '../../../platform/config';
+import { getDraftCapabilities, runSharedDraft, type DraftCapabilities, type DraftRequest } from '../api';
 import { useAuth } from '../../../context/AuthContext';
 import { DemoReadOnlyGuard } from '../../../components/auth/DemoReadOnlyGuard';
 import React, { useState, useEffect, useRef} from 'react';
-import { authHeaders } from '../../../platform/client';
 import { useEditor, EditorContent } from '@tiptap/react';
 import StarterKit from '@tiptap/starter-kit';
 import Placeholder from '@tiptap/extension-placeholder';
@@ -69,14 +70,7 @@ type BrowserAiResult = {
   details: VariantDetails;
 };
 
-type CloudAiResult = {
-  text: string;
-  details: VariantDetails;
-};
-
-
 const LINKEDIN_MAX_CHARS = 3000;
-const BACKEND_URL = APP_API_BASE_URL;
 
 // Fallback constants for context selection & tones
 const MEETING_CONTEXTS = [
@@ -97,12 +91,6 @@ const MEETING_CONTEXTS = [
   { id: 'general', label: 'General / other', hint: 'Use your notes and let AI determine the best structure.' },
 ];
 
-// Available Cloud Providers and models
-const CLOUD_PROVIDERS = [
-  { id: 'gemini', name: 'Google Gemini', defaultModel: 'gemini-2.5-flash', models: ['gemini-2.5-flash', 'gemini-1.5-flash', 'gemini-1.5-pro', 'gemini-2.0-flash'] },
-  { id: 'openai', name: 'OpenAI', defaultModel: 'gpt-4o-mini', models: ['gpt-4o-mini', 'gpt-4o', 'gpt-3.5-turbo'] },
-  { id: 'anthropic', name: 'Anthropic Claude', defaultModel: 'claude-3-5-sonnet-20241022', models: ['claude-3-5-sonnet-20241022', 'claude-3-haiku-20240307'] },
-];
 const tonesList = ['Professional', 'Action-Oriented', 'Storytelling', 'Bold / Thought-Provoking', 'Conversational', 'Empathetic'];
 
 export type BrowserAiAvailability =
@@ -630,7 +618,8 @@ const convertHtmlToLinkedInTextOLD = (html: string): string => {
 const formatToHtml = (rawText: string, isListVariant: boolean): string => {
   if (!rawText) return '';
   
-  const lines = rawText.split('\n').map((l) => l.trim()).filter((l) => l.length > 0);
+  const lines = rawText.split('\n').map((line) => line.trim().replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;').replace(/>/g, '&gt;')).filter(Boolean);
   const htmlBlocks: string[] = [];
   let currentListItems: string[] = [];
 
@@ -670,7 +659,7 @@ interface LinkedInWorkspaceProps {
 export function LinkedInWorkspace ({ user, isDemo }: LinkedInWorkspaceProps) {
   // Inject SaaS Auth Hooks at the top of your component body:
   // Extract auth tier states
-  const { isPro, isTrial, openUpgradeModal } = useAuth();
+  const { isPro, isTrial, token, openUpgradeModal } = useAuth();
 
   
   const [currentView, setCurrentView] = useState<'landing' | 'workspace'>('landing');
@@ -692,25 +681,34 @@ export function LinkedInWorkspace ({ user, isDemo }: LinkedInWorkspaceProps) {
   // Tab state for mobile viewport layout switching ('editor' | 'preview')
   const [mobileTab, setMobileTab] = useState<'editor' | 'preview'>('editor');
   
-  // Cloud Provider & API Key States
-  const [cloudProvider, setCloudProvider] = useState<string>('gemini');
-  const [cloudModel, setCloudModel] = useState<string>('gemini-2.5-flash');
-  const [cloudApiKey, setCloudApiKey] = useState<string>('');
-  const [customProvider, setCustomProvider] = useState<string>('');
-  const [customModel, setCustomModel] = useState<string>('');
-  const [showApiKey, setShowApiKey] = useState<boolean>(false);
-
   const [generationProgress, setGenerationProgress] = useState<number>(0);
   const [generationStage, setGenerationStage] = useState<string>('');
   const [browserAiStatus, setBrowserAiStatus] = useState<BrowserAiAvailability>('checking');
   const [browserAiMessage, setBrowserAiMessage] = useState<string>('Checking local AI...');
   const [browserAiDownloadProgress, setBrowserAiDownloadProgress] = useState<number>(0);
-  const [showBrowserAiHelp, setShowBrowserAiHelp] = useState<boolean>(false);
-  // Automatic = use local AI when available, otherwise Demo Mode Server AI.
-  const [aiMode, setAiMode] = useState<'auto' | 'cloud' | 'demo'>('auto');
-  const [demoAvailable, setDemoAvailable] = useState<boolean>(false);
-  const [demoProviders, setDemoProviders] = useState<string[]>([]);
-  const useBrowserAi = aiMode === 'auto';
+  const [sharedMode, setSharedMode] = useState<AnalysisMode>('On-device rules');
+  const [draftCapabilities, setDraftCapabilities] = useState<DraftCapabilities | null>(null);
+  const [draftPreview, setDraftPreview] = useState<DraftRequest | null>(null);
+  const cloudAllowed = Boolean(token && !isDemo && DEPLOYMENT_MODE !== 'airgapped'
+    && draftCapabilities?.cloud_enabled && draftCapabilities.providers?.length
+    && draftCapabilities.tasks.includes('linkedin.draft_post'));
+  const browserAvailability = browserAiStatus === 'ready' ? 'available'
+    : DEPLOYMENT_MODE === 'airgapped' || browserAiStatus === 'unsupported' || browserAiStatus === 'error'
+      ? 'unavailable' : browserAiStatus;
+
+  useEffect(() => {
+    setDraftCapabilities(null);
+    setDraftPreview(null);
+    if (!token || isDemo || DEPLOYMENT_MODE === 'airgapped') return;
+    let active = true;
+    getDraftCapabilities().then(result => {
+      if (active) setDraftCapabilities(result);
+    }).catch(() => {
+      if (active) setDraftCapabilities(null);
+    });
+    return () => { active = false; };
+  }, [token, isDemo]);
+
   const [generationMode, setGenerationMode] = useState<'idle' | 'browser' | 'cloud' | 'template'>('idle');
 
   const [isListening, setIsListening] = useState<boolean>(false);
@@ -798,20 +796,6 @@ export function LinkedInWorkspace ({ user, isDemo }: LinkedInWorkspaceProps) {
 
   
 
-    // Handle Provider Change
-  const handleProviderChange = (providerId: string) => {
-    setCloudProvider(providerId);
-    const matched = CLOUD_PROVIDERS.find((p) => p.id === providerId);
-    if (matched) {
-      setCloudModel(matched.defaultModel);
-    } else {
-      setCloudModel('');
-    }
-  };
-
-  const effectiveProvider = cloudProvider === 'custom' ? customProvider.trim() : cloudProvider;
-  const effectiveModel = cloudProvider === 'custom' ? customModel.trim() : cloudModel;
-
   const detectGoalFromPrompt = (text: string): string => {
     const normalized = text.toLowerCase();
     if (!normalized.trim()) return 'General / Context';
@@ -828,23 +812,6 @@ export function LinkedInWorkspace ({ user, isDemo }: LinkedInWorkspaceProps) {
     if (/(enterprise|trusted|secure|proven|authority|strategy|confidence)/.test(normalized)) return 'Authoritative';
     return 'Conversational';
   };
-
-  useEffect(() => {
-    let cancelled = false;
-    fetch(`${BACKEND_URL}/api/v1/llm/config`)
-      .then((response) => response.ok ? response.json() : Promise.reject(new Error(`Config check failed (${response.status})`)))
-      .then((config) => {
-        if (!cancelled) {
-          setDemoAvailable(Boolean(config?.demo_available));
-          setDemoProviders(Array.isArray(config?.demo_providers) ? config.demo_providers : []);
-        }
-      })
-      .catch((error) => {
-        console.warn('Demo AI capability check failed:', error);
-        if (!cancelled) setDemoAvailable(false);
-      });
-    return () => { cancelled = true; };
-  }, []);
 
   useEffect(() => {
     const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
@@ -998,14 +965,13 @@ export function LinkedInWorkspace ({ user, isDemo }: LinkedInWorkspaceProps) {
 
       const unsupportedMessage =
         `Local AI is not available in ${browserName}. ` +
-        `Automatic mode will use Demo Mode Server AI instead.`;
+        `Choose on-device rules for a draft without an AI model.`;
 
       setBrowserAiStatus('unsupported');
       setBrowserAiMessage(unsupportedMessage);
-      setShowBrowserAiHelp(true);
       setStatusMessage({
         type: 'info',
-        text: `${browserName} does not currently support local AI. Demo Mode Server AI fallback is available.`
+        text: `${browserName} does not currently support local AI.`
       });
       return;
     }
@@ -1216,6 +1182,50 @@ export function LinkedInWorkspace ({ user, isDemo }: LinkedInWorkspaceProps) {
 
   //return err;
 };
+  const runDraft = async (mode: AnalysisMode, draft: DraftRequest, apiKey?: string, provider?: string) => {
+    setDraftPreview(null);
+    if (mode === 'Cloud AI' && (!cloudAllowed || !provider)) return;
+    setIsGenerating(true);
+    setStatusMessage(null);
+    setVariants([]);
+    try {
+      let text: string;
+      let details: VariantDetails | undefined;
+      if (mode === 'Cloud AI') {
+        const response = await runSharedDraft(draft, provider!, apiKey);
+        text = response.content;
+        details = { provider: response.provider, model: response.model, success: true };
+      } else if (mode === 'On-device AI') {
+        const session = await getBrowserAiSession(progress => {
+          setBrowserAiStatus('downloading');
+          setBrowserAiDownloadProgress(progress);
+          updateGenerationProgress(progress, 'Preparing the on-device model…');
+        });
+        if (!session) throw new Error('On-device AI is unavailable. Try on-device rules.');
+        setBrowserAiStatus('ready');
+        const result = await generateWithBrowserAi(
+          draft.input.topic, detectGoalFromPrompt(draft.input.topic), draft.input.tone,
+          'story', undefined, session,
+        );
+        if (!result.details.success) throw new Error('On-device AI could not draft this post. Try on-device rules.');
+        text = result.text;
+        details = result.details;
+      } else {
+        text = `${draft.input.topic}\n\nWhat stands out to you about this topic? Share your perspective below.`;
+      }
+      setGenerationMode(mode === 'Cloud AI' ? 'cloud' : mode === 'On-device AI' ? 'browser' : 'template');
+      setVariants([{ id: 'v1', title: 'LinkedIn draft', badge: mode, contentHtml: formatToHtml(text, false), details }]);
+      setDailyGenerations(previous => previous + 1);
+      setStatusMessage({ type: 'success', text: `Draft generated using ${mode}.` });
+    } catch (error) {
+      setStatusMessage({ type: 'error', text: error instanceof Error ? error.message : 'Could not generate a draft.' });
+    } finally {
+      setIsGenerating(false);
+      setGenerationProgress(0);
+      setGenerationStage('');
+    }
+  };
+
   const generateMultiVariants = async () => {
 
     // 🔒 Demo Guard
@@ -1242,323 +1252,27 @@ export function LinkedInWorkspace ({ user, isDemo }: LinkedInWorkspaceProps) {
     }
 
     
-    setIsGenerating(true);
-    setVariants([]);
-    updateGenerationProgress(5, 'Preparing AI generation...');
-    //const contextText = prompt.trim() || 'General Corporate Update';
-    const computedGoal = detectGoalFromPrompt(contextText);
-    const computedTone = selectedTone === 'Conversational' ? detectToneFromPrompt(contextText) : selectedTone;
-
-    if (aiMode === 'demo' && !demoAvailable) {
-      setStatusMessage({ type: 'error', text: 'Demo Mode is not available because the server-side AI provider is not configured.' });
-      setIsGenerating(false);
-      setGenerationProgress(0);
-      setGenerationStage('');
+    const draft: DraftRequest = {
+      task: 'linkedin.draft_post',
+      input: {
+        topic: contextText,
+        target_audience: 'Business professionals',
+        tone: selectedTone === 'Conversational' ? detectToneFromPrompt(contextText) : selectedTone,
+      },
+    };
+    if (sharedMode === 'Cloud AI') {
+      if (cloudAllowed) setDraftPreview(draft);
+      else setStatusMessage({ type: 'error', text: 'Cloud AI is unavailable. Choose an on-device mode.' });
       return;
     }
-
-    if (aiMode === 'cloud' && !cloudApiKey.trim()) {
-      setStatusMessage({ type: 'error', text: 'Please enter your API key for Cloud AI, or select Demo Mode to use the server-side key.' });
-      setIsGenerating(false);
-      setGenerationProgress(0);
-      setGenerationStage('');
-      return;
-    }
-
-    if (cloudProvider === 'custom' && (!customProvider.trim() || !customModel.trim())) {
-      setStatusMessage({ type: 'error', text: 'Please enter both a custom AI provider and model.' });
-      setIsGenerating(false);
-      setGenerationProgress(0);
-      setGenerationStage('');
-      return;
-    }
-
-    const createVariant = (id: string, title: string, text: string, details?: VariantDetails): VariantOption => ({
-      id,
-      title,
-      badge: details?.error 
-        ? 'Failed' 
-        : details?.success 
-        ? (details.provider === 'browser' ? 'Local AI' : (aiMode === 'demo' ? 'Demo Mode Server AI' : `Cloud AI (${details.provider})`)) 
-        : 'Generating...',
-      contentHtml: formatToHtml(text, id === 'v2'),
-      details,
-    });
-
-    try {
-      let browserSession: any | null = null;
-
-      if (useBrowserAi) {
-        const browserCheck = await checkBrowserAiAvailability();
-        setBrowserAiStatus(browserCheck.status);
-        setBrowserAiMessage(browserCheck.message);
-
-        if (browserCheck.status === 'ready' || browserCheck.status === 'downloadable' || browserCheck.status === 'downloading') {
-          updateGenerationProgress(10, browserCheck.status === 'ready'
-            ? 'Local AI ready — generating draft...'
-            : 'Preparing local AI model...');
-
-          browserSession = await getBrowserAiSession((progress) => {
-            const safeProgress = Math.round(Math.max(0, Math.min(100, progress)));
-            setBrowserAiStatus('downloading');
-            setBrowserAiDownloadProgress(safeProgress);
-            updateGenerationProgress(
-              Math.min(18, 10 + Math.floor(safeProgress * 0.08)),
-              `Local AI — downloading local model (${safeProgress}%)...`
-            );
-          });
-
-          if (browserSession) {
-            setBrowserAiStatus('ready');
-            setBrowserAiMessage('Local AI is available.');
-            setBrowserAiDownloadProgress(100);
-          } else {
-            const failedCheck = await checkBrowserAiAvailability();
-            setBrowserAiStatus(failedCheck.status);
-            setBrowserAiMessage(failedCheck.message);
-          }
-        }
-      }
-
-      if (useBrowserAi && !browserSession && !demoAvailable) {
-        setBrowserAiStatus((current) => current === 'checking' ? 'unavailable' : current);
-        setBrowserAiMessage((current) => current || 'Local AI is unavailable and Demo Mode Server AI is not configured on the server.');
-        setStatusMessage({ type: 'error', text: 'Local AI is unavailable and Demo Mode Server AI is not configured. Select Cloud AI and enter your API key.' });
-        setIsGenerating(false);
-        setGenerationProgress(0);
-        setGenerationStage('');
+    if (sharedMode === 'On-device AI' && browserAvailability !== 'available') {
+      if (browserAvailability === 'unavailable' || browserAvailability === 'checking') {
+        setStatusMessage({ type: 'error', text: 'On-device AI is unavailable. Choose on-device rules.' });
         return;
       }
-
-      if (useBrowserAi && !browserSession) {
-        setBrowserAiStatus((current) => current === 'checking' ? 'unavailable' : current);
-        setBrowserAiMessage((current) => current || 'Local AI is unavailable; Demo Mode Server AI will be used instead.');
-        setStatusMessage({
-          type: 'info',
-          text: 'Local AI is not available on this device. Using Demo Mode Server AI instead.'
-        });
-      }
-      let storyBrowser: BrowserAiResult | null = null;
-      let storyCloud: CloudAiResult | null = null;
-      let finalMode: 'browser' | 'cloud' | 'template' = 'template';
-
-      if (useBrowserAi && browserSession) {
-        updateGenerationProgress(12, 'Local AI ready — generating draft...');
-        updateGenerationProgress(20, 'Local AI — streaming draft...');
-        
-        storyBrowser = await generateWithBrowserAi(
-          contextText, 
-          computedGoal, 
-          computedTone, 
-          'story',
-          (partial) => {
-            const progress = Math.min(45, 20 + Math.floor(partial.length / 30));
-            updateGenerationProgress(progress, 'Local AI — streaming draft...');
-          },
-          browserSession // Pass active session object directly!
-        );
-        
-        updateGenerationProgress(82, 'Local AI — draft complete...');
-      }
-      //if (useBrowserAi && browserSession) {
-      //  updateGenerationProgress(12, 'Local AI ready — generating draft...');
-
-      //  updateGenerationProgress(20, 'Local AI — streaming draft...');
-      //  storyBrowser = await generateWithBrowserAi(
-      //    contextText, computedGoal, computedTone, 'story',
-      //    (partial) => {
-      //      const progress = Math.min(45, 20 + Math.floor(partial.length / 30));
-      //      updateGenerationProgress(progress, 'Local AI — streaming draft...');
-      //    }
-      //  );
-      //  updateGenerationProgress(82, 'Local AI — draft complete...');
-      //}
-
-      // --- 2. Cloud SSE Stream Handler with Completion Fallback ---
-      const streamCloudVariant = async (styleFormat: 'story' | 'list', variantId: string): Promise<CloudAiResult> => {
-        const generatedPrompt = buildGenerationPrompt(contextText, computedGoal, computedTone, styleFormat, meetingContext);
-        const start = performance.now();
-        const details: VariantDetails = {
-          provider: effectiveProvider || cloudProvider,
-          model: effectiveModel || undefined,
-          success: false,
-          params: { temperature: 0.7, max_tokens: 1200 },
-          timeMs: 0,
-        };
-        let accumulated = '';
-
-        try {
-          // FIX: Pass cloudApiKey if available, otherwise fall back to demo_mode in 'auto' mode
-          const isDemoMode = aiMode === 'demo' || (aiMode === 'auto' && !cloudApiKey);
-          const effectiveApiKey = cloudApiKey || undefined;
-          const response = await fetch(`${BACKEND_URL}/api/v1/llm/stream`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json', 'Accept': 'text/event-stream', ...authHeaders() },
-            body: JSON.stringify({
-              provider: effectiveProvider,
-              model: effectiveModel,
-              prompt: generatedPrompt,
-              //api_key: (aiMode === 'cloud') ? (cloudApiKey || undefined) : undefined,
-              //demo_mode: aiMode === 'demo' || (aiMode === 'auto' && !browserSession),
-              api_key: effectiveApiKey,
-              demo_mode: isDemoMode,
-              prefer_browser: false,
-              prefer_cloud: true,
-              params: { temperature: 0.7, max_tokens: 1200 },
-            }),
-          });
-
-          if (!response.ok || !response.body) {
-            const errorBody = await response.text();
-            details.error = formatUserFriendlyError(`API failure (${response.status}): ${errorBody}`);
-            details.timeMs = Math.round(performance.now() - start);
-            return { text: '', details };
-          }
-
-          const reader = response.body.getReader();
-          const decoder = new TextDecoder();
-          let buffer = '';
-
-          const applyStreamingText = (textOverride?: string) => {
-            const displayText = textOverride !== undefined ? textOverride : accumulated;
-            const title = styleFormat === 'story'
-              ? `📖 ${computedGoal} (Narrative Hook)`
-              : `📋 ${computedGoal} (Bulleted Takeaways)`;
-            const streamingDetails = { ...details, success: Boolean(displayText.trim()), timeMs: Math.round(performance.now() - start) };
-            setVariants((current) => {
-              const existing = current.filter((v) => v.id !== variantId);
-              const next = [...existing, createVariant(variantId, title, displayText, streamingDetails)];
-              return next.sort((a, b) => a.id.localeCompare(b.id));
-            });
-          };
-
-          const consumeEvent = (eventBlock: string) => {
-            const dataLines = eventBlock.split(/\r?\n/).filter((line) => line.startsWith('data:'));
-            if (!dataLines.length) return;
-            const data = dataLines.map((line) => line.slice(5).trimStart()).join('\n');
-            if (!data || data === '[DONE]') return;
-
-            let chunk: any = data;
-            try { chunk = JSON.parse(data); } catch { return; }
-
-            // Handle incremental tokens
-            if (chunk?.type === 'token' && typeof chunk?.text === 'string') {
-              accumulated += chunk.text;
-              const base = styleFormat === 'story' ? 20 : 55;
-              const cap = styleFormat === 'story' ? 45 : 80;
-              const progress = Math.min(cap, base + Math.floor(accumulated.length / 30));
-              updateGenerationProgress(
-                progress,
-                `AI — streaming ${styleFormat === 'story' ? 'Narrative' : 'Takeaways'} variant...`
-              );
-              applyStreamingText();
-            }
-
-            if (chunk?.model) details.model = chunk.model;
-            if (chunk?.provider) details.provider = chunk.provider;
-            if (chunk?.usage) details.usage = chunk.usage;
-            if (chunk?.rate_limit || chunk?.rateLimit) details.rateLimit = chunk.rate_limit || chunk.rateLimit;
-            if (chunk?.type === 'error' && chunk?.error) details.error = formatUserFriendlyError(String(chunk.error));
-          };
-
-          while (true) {
-            const { value, done } = await reader.read();
-            if (value) {
-              buffer += decoder.decode(value, { stream: !done });
-              const events = buffer.split(/\r?\n\r?\n/);
-              buffer = events.pop() || '';
-              events.forEach(consumeEvent);
-            }
-            if (done) break;
-          }
-
-          // Flush remaining buffer data
-          if (buffer.trim()) consumeEvent(buffer);
-
-          // Final completion pass: sanitize text if trailing sentence is incomplete
-          accumulated = sanitizeIncompleteSentence(accumulated);
-
-          details.timeMs = Math.round(performance.now() - start);
-          details.success = Boolean(accumulated.trim()) && !details.error;
-          if (!details.success && !details.error) details.error = 'Cloud streaming returned no usable text.';
-
-          applyStreamingText(accumulated);
-          return { text: accumulated.trim(), details };
-        } catch (error: any) {
-          details.timeMs = Math.round(performance.now() - start);
-          details.error = formatUserFriendlyError(error?.message || String(error));
-
-          // Ensure state sanitization on error
-          accumulated = sanitizeIncompleteSentence(accumulated);
-
-          const title = styleFormat === 'story'
-            ? `📖 ${computedGoal} (Narrative Hook)`
-            : `📋 ${computedGoal} (Bulleted Takeaways)`;
-          const streamingDetails = {
-            ...details,
-            success: Boolean(accumulated.trim()),
-            timeMs: Math.round(performance.now() - start),
-          };
-          setVariants((current) => {
-            const existing = current.filter((v) => v.id !== variantId);
-            const next = [
-              ...existing,
-              createVariant(variantId, title, accumulated, streamingDetails),
-            ];
-            return next.sort((a, b) => a.id.localeCompare(b.id));
-          });
-
-          return { text: accumulated.trim(), details };
-        }
-      };
-  
-
-      if (!storyBrowser?.details.success) {
-        updateGenerationProgress(20, aiMode === 'demo' ? 'Demo Mode — streaming descriptive draft...' : 'AI — streaming descriptive draft...');
-        storyCloud = await streamCloudVariant('story', 'v1');
-        updateGenerationProgress(82, 'Descriptive draft complete...');
-      }
-
-      const storyFinal = storyBrowser?.details.success ? storyBrowser : storyCloud;
-
-      if (storyFinal?.details.success) {
-        finalMode = storyFinal.details.provider === 'browser' ? 'browser' : 'cloud';
-      }
-
-      const activeProviderLabel = finalMode === 'browser'
-        ? 'Local AI'
-        : finalMode === 'cloud'
-        ? (aiMode === 'demo' ? 'Demo Mode Server AI' : `Cloud AI (${effectiveProvider || cloudProvider})`)
-        : 'Template';
-
-      updateGenerationProgress(92, 'Finalizing draft...');
-      setVariants([
-        createVariant('v1', '✍️ Descriptive Draft', storyFinal?.text || '', storyFinal?.details),
-      ]);
-
-      if (browserSession) {
-        setBrowserAiStatus('ready');
-        setBrowserAiMessage('Local AI is available.');
-      }
-      setGenerationMode(finalMode);
-      setStatusMessage({
-        type: finalMode === 'template' ? 'info' : 'success',
-        text: finalMode === 'template' ? 'Generated a draft from template.' : `Generated a draft via ${activeProviderLabel}.`,
-      });
-      updateGenerationProgress(100, 'Generation complete');
-      window.setTimeout(() => {
-        setGenerationProgress(0);
-        setGenerationStage('');
-      }, 900);
-    } catch (error: any) {
-      setStatusMessage({ type: 'error', text: `Variant generation failed: ${error?.message || String(error)}` });
-      setGenerationProgress(0);
-      setGenerationStage('');
-    } finally {
-      setIsGenerating(false);
+      if (!window.confirm('Prepare the on-device AI model? Your browser may need to download it.')) return;
     }
-    // Track count upon success:
-  setDailyGenerations((prev) => prev + 1);
+    await runDraft(sharedMode, draft);
   };
 
   const applyVariantToEditor = (htmlContent: string) => {
@@ -2175,196 +1889,21 @@ export function LinkedInWorkspace ({ user, isDemo }: LinkedInWorkspaceProps) {
           {/* TAB 2: AI CONTROLS */}
           {activeTab === 'ai' && (
             <div className="workspace-card" style={{ backgroundColor: '#ffffff', borderRadius: '16px', padding: '24px', border: '1px solid #e2e8f0', display: 'flex', flexDirection: 'column', gap: '18px' }}>
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '12px', backgroundColor: '#eff6ff', border: '1px solid #bfdbfe', padding: '16px', borderRadius: '12px' }}>
-                <label style={{ fontSize: '12px', fontWeight: '800', color: '#1e3a8a' }}>
-                  Select AI Processing Engine
-                </label>
+              <AnalysisModePicker mode={sharedMode} onChange={setSharedMode} availability={browserAvailability}
+                cloudAllowed={cloudAllowed} cloudUnavailableMessage="PlatformCore Cloud AI is unavailable for this session."
+                disabled={isGenerating || !!draftPreview} />
 
-                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(120px, 1fr))', gap: '8px' }}>
-                  <button
-                    type="button"
-                    onClick={() => setAiMode('auto')}
-                    style={{
-                      padding: '10px', borderRadius: '8px', border: `2px solid ${aiMode === 'auto' ? '#2563eb' : '#93c5fd'}`,
-                      backgroundColor: aiMode === 'auto' ? '#ffffff' : '#f0f9ff', textAlign: 'left', cursor: 'pointer'
-                    }}
-                  >
-                    <span style={{ fontSize: '11px', fontWeight: '800', color: '#1e3a8a', display: 'block' }}>⚡ Auto (Local)</span>
-                    <span style={{ fontSize: '10px', color: '#475569' }}>Chrome Gemini Nano</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => setAiMode('cloud')}
-                    style={{
-                      padding: '10px', borderRadius: '8px', border: `2px solid ${aiMode === 'cloud' ? '#2563eb' : '#93c5fd'}`,
-                      backgroundColor: aiMode === 'cloud' ? '#ffffff' : '#f0f9ff', textAlign: 'left', cursor: 'pointer'
-                    }}
-                  >
-                    <span style={{ fontSize: '11px', fontWeight: '800', color: '#1e3a8a', display: 'block' }}>☁️ Cloud AI</span>
-                    <span style={{ fontSize: '10px', color: '#475569' }}>OpenAI / Claude / Gemini</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    disabled={!demoAvailable}
-                    onClick={() => setAiMode('demo')}
-                    style={{
-                      padding: '10px', borderRadius: '8px', border: `2px solid ${aiMode === 'demo' ? '#2563eb' : '#93c5fd'}`,
-                      backgroundColor: aiMode === 'demo' ? '#ffffff' : '#f0f9ff', textAlign: 'left', cursor: 'pointer'
-                    }}
-                  >
-                    <span style={{ fontSize: '11px', fontWeight: '800', color: '#1e3a8a', display: 'block' }}>🧪 Demo Server</span>
-                    <span style={{ fontSize: '10px', color: '#475569' }}>Server Key Quota</span>
-                  </button>
+              {draftPreview && cloudAllowed && (
+                <div className="postpilot-cloud-consent">
+                  <CloudAnalysisConsent payload={draftPreview} recipient="PlatformCore"
+                    providers={draftCapabilities?.providers} confirmLabel="Send and generate draft"
+                    onConfirm={(key, provider) => void runDraft('Cloud AI', draftPreview, key, provider)}
+                    onUseLocal={() => void runDraft('On-device rules', draftPreview)}
+                    onCancel={() => setDraftPreview(null)} />
                 </div>
+              )}
 
-                {/* CLOUD API SETTINGS */}
-                {aiMode === 'cloud' && (
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: '10px', backgroundColor: '#ffffff', padding: '12px', borderRadius: '8px', border: '1px solid #93c5fd' }}>
-                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px' }}>
-                      <div>
-                        <label style={{ display: 'block', fontSize: '10px', fontWeight: '700', color: '#1e3a8a', marginBottom: '4px' }}>Provider</label>
-                        <select
-                          value={cloudProvider}
-                          onChange={(e) => handleProviderChange(e.target.value)}
-                          style={{ width: '100%', padding: '8px', borderRadius: '6px', border: '1px solid #93c5fd', fontSize: '12px' }}
-                        >
-                          {CLOUD_PROVIDERS.map((p) => (
-                            <option key={p.id} value={p.id}>{p.name}</option>
-                          ))}
-                          <option value="custom">Custom Provider</option>
-                        </select>
-                      </div>
-
-                      <div>
-                        <label style={{ display: 'block', fontSize: '10px', fontWeight: '700', color: '#1e3a8a', marginBottom: '4px' }}>Model</label>
-                        <select
-                          value={cloudModel}
-                          onChange={(e) => setCloudModel(e.target.value)}
-                          style={{ width: '100%', padding: '8px', borderRadius: '6px', border: '1px solid #93c5fd', fontSize: '12px' }}
-                        >
-                          {CLOUD_PROVIDERS.find((p) => p.id === cloudProvider)?.models.map((m) => (
-                            <option key={m} value={m}>{m}</option>
-                          ))}
-                        </select>
-                      </div>
-                    </div>
-
-                    <div>
-                      <label style={{ display: 'block', fontSize: '10px', fontWeight: '700', color: '#1e3a8a', marginBottom: '4px' }}>API Key (In-Memory Only)</label>
-                      <div style={{ position: 'relative', display: 'flex', alignItems: 'center' }}>
-                        <input
-                          type={showApiKey ? 'text' : 'password'}
-                          value={cloudApiKey}
-                          onChange={(e) => setCloudApiKey(e.target.value)}
-                          placeholder="sk-..."
-                          style={{ width: '100%', padding: '8px 36px 8px 10px', borderRadius: '6px', border: '1px solid #93c5fd', fontSize: '12px' }}
-                        />
-                        <button
-                          type="button"
-                          onClick={() => setShowApiKey(!showApiKey)}
-                          style={{ position: 'absolute', right: '8px', border: 'none', background: 'none', cursor: 'pointer' }}
-                        >
-                          {showApiKey ? <EyeOff size={14} /> : <Eye size={14} />}
-                        </button>
-                      </div>
-                    </div>
-                  </div>
-                )}
-
-                {/* DEMO MODE PANEL */}
-                {aiMode === 'demo' && (
-                  <div style={{ padding: '9px 10px', borderRadius: '8px', background: '#dbeafe', color: '#1e3a8a', fontSize: '11px', lineHeight: 1.45, wordBreak: 'break-word' }}>
-                    <strong>Demo Mode Active:</strong> Uses the application's server-side AI key. Availability depends on configured provider quota.
-                    {demoProviders.length > 0 && <span> Server providers: {demoProviders.join(', ')}.</span>}
-                  </div>
-                )}
-
-                {/* BROWSER LOCAL AI STATUS PANEL */}
-                {aiMode === 'auto' && (
-                  <div style={{
-                    backgroundColor: browserAiStatus === 'ready' ? '#f0fdf4' : '#fffbeb',
-                    border: `1px solid ${browserAiStatus === 'ready' ? '#bbf7d0' : '#fde68a'}`,
-                    borderRadius: '10px',
-                    padding: '10px 12px',
-                    width: '100%',
-                    boxSizing: 'border-box'
-                  }}>
-                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', flexWrap: 'wrap' }}>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '7px', minWidth: 0, flex: '1 1 auto' }}>
-                        {browserAiStatus === 'ready'
-                          ? <CheckCircle2 size={15} color="#15803d" style={{ flexShrink: 0 }} />
-                          : <Sparkles size={15} color="#b45309" style={{ flexShrink: 0 }} />}
-                        <div style={{ minWidth: 0, overflowWrap: 'break-word' }}>
-                          <div style={{ fontSize: '11px', fontWeight: '800', color: '#334155' }}>
-                            Local AI: {browserAiStatus === 'ready' ? 'Available' : 'Unavailable'}
-                          </div>
-                          <div style={{ fontSize: '10px', color: '#64748b', marginTop: '2px', wordBreak: 'break-word' }}>
-                            {browserAiMessage}
-                          </div>
-                        </div>
-                      </div>
-
-                      <div style={{ display: 'flex', gap: '5px', flexShrink: 0 }}>
-                        {browserAiStatus !== 'ready' && (
-                          <button
-                            type="button"
-                            onClick={() => void checkBrowserAi(true)}
-                            disabled={browserAiStatus === 'checking' || browserAiStatus === 'downloading'}
-                            style={{
-                              border: '1px solid #cbd5e1',
-                              backgroundColor: '#ffffff',
-                              color: '#334155',
-                              borderRadius: '6px',
-                              padding: '5px 8px',
-                              fontSize: '10px',
-                              fontWeight: '700',
-                              cursor: 'pointer'
-                            }}
-                          >
-                            {browserAiStatus === 'downloading' ? 'Downloading...' : 'Check / Set Up'}
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          onClick={() => setShowBrowserAiHelp((value) => !value)}
-                          style={{
-                            border: 'none',
-                            background: 'transparent',
-                            color: '#2563eb',
-                            fontSize: '10px',
-                            fontWeight: '700',
-                            cursor: 'pointer',
-                            padding: '5px'
-                          }}
-                        >
-                          {showBrowserAiHelp ? 'Hide help' : 'How does this work?'}
-                        </button>
-                      </div>
-                    </div>
-
-                    {showBrowserAiHelp && (
-                      <div style={{
-                        marginTop: '9px',
-                        paddingTop: '9px',
-                        borderTop: '1px solid #fde68a',
-                        fontSize: '10px',
-                        lineHeight: '1.5',
-                        color: '#475569'
-                      }}>
-                        <strong style={{ color: '#334155' }}>Local AI is used when device supports it.</strong>
-                        <div style={{ marginTop: '4px' }}>
-                          Uses Chrome Gemini Nano on-device. In Automatic mode, falls back to Demo Server AI if unsupported.
-                        </div>
-                      </div>
-                    )}
-                  </div>
-                )}
-              </div>
-
-              {/* GENERATE ACTION BUTTON */}
-              <button
+              {!draftPreview && <button
                 type="button"
                 onClick={generateMultiVariants}
                 disabled={isGenerating}
@@ -2372,7 +1911,7 @@ export function LinkedInWorkspace ({ user, isDemo }: LinkedInWorkspaceProps) {
               >
                 {isGenerating ? <RefreshCw size={16} className="animate-spin" /> : <Sparkles size={16} />}
                 <span>{isGenerating ? 'Drafting LinkedIn Post...' : 'Generate Post Draft'}</span>
-              </button>
+              </button>}
 
               {/* AI GENERATION PROGRESS */}
               {generationProgress > 0 && (
@@ -2405,7 +1944,7 @@ export function LinkedInWorkspace ({ user, isDemo }: LinkedInWorkspaceProps) {
                           fontSize: '10px',
                           fontWeight: '700'
                         }}>
-                          {aiMode === 'cloud'
+                          {generationMode === 'cloud'
                             ? 'Local AI not used'
                             : browserAiStatus === 'ready'
                             ? `${getBrowserAiModelName()} Ready`
@@ -2415,10 +1954,10 @@ export function LinkedInWorkspace ({ user, isDemo }: LinkedInWorkspaceProps) {
                             ? 'Local AI Model Ready to Prepare'
                             : browserAiStatus === 'checking'
                             ? 'Checking Local AI'
-                            : 'Local AI Unavailable — Demo fallback'}
+                            : 'Local AI unavailable'}
                         </span>
                         <span style={{ backgroundColor: generationMode === 'browser' ? '#fef3c7' : generationMode === 'cloud' ? '#e0f2fe' : '#f3f4f6', color: generationMode === 'browser' ? '#92400e' : generationMode === 'cloud' ? '#075985' : '#374151', padding: '3px 8px', borderRadius: '12px', fontSize: '10px', fontWeight: '700' }}>
-                          {generationMode === 'browser' ? 'Final: Local AI' : generationMode === 'cloud' ? (aiMode === 'demo' ? 'Final: Demo Mode Server AI' : 'Final: Cloud AI') : generationMode === 'template' ? 'Final: Template' : 'Final: Pending'}
+                          {generationMode === 'browser' ? 'Final: Local AI' : generationMode === 'cloud' ? 'Final: Cloud AI' : generationMode === 'template' ? 'Final: Template' : 'Final: Pending'}
                         </span>
                       </div>
                     </div>
